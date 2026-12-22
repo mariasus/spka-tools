@@ -1,0 +1,18 @@
+cff-version: 1.2.0
+message: "If you use these tools, please cite them as below."
+type: software
+title: "spka-tools: from OpenMC and NJOY to SPECTRA-PKA, a set of tools for PKA-spectrum calculations"
+version: 1.0.0
+authors:
+  - family-names: Susini
+    given-names: Maria
+    affiliation: "University of Turin"
+    orcid: "https://orcid.org/0009-0007-2194-2696"
+license: MIT
+repository-code: "https://github.com/mariasus/spka-tools"
+keywords:
+  - SPECTRA-PKA
+  - NJOY
+  - OpenMC
+  - primary knock-on atoms
+  - radiation damage

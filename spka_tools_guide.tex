@@ -1,0 +1,513 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\DisableLigatures[-]{encoding=T1,family=tt*}   % keep -- as two hyphens in \code{}
+\usepackage{amsmath}
+\usepackage{booktabs,tabularx,array}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{enumitem}
+\usepackage{tikz}
+\usepackage[hidelinks]{hyperref}
+
+\newcommand{\red}[1]{\textcolor{red}{#1}}
+\newcommand{\code}[1]{\texttt{#1}}
+\newcolumntype{L}{>{\raggedright\arraybackslash}X}
+\lstset{basicstyle=\ttfamily\small,columns=fullflexible,keepspaces=true,
+	frame=single,framerule=0.3pt,rulecolor=\color{gray},backgroundcolor=\color{gray!6},
+	breaklines=true,showstringspaces=false,aboveskip=6pt,belowskip=6pt}
+\setlist{itemsep=1pt,topsep=3pt}
+
+\title{From OpenMC and NJOY to SPECTRA-PKA:\\ a set of tools for PKA-spectrum calculations\\[4pt]
+	\large User guide}
+\author{Maria Susini}
+\date{Version 1.0.0 -- December 2026\\ \url{https://github.com/mariasus/spka-tools}}
+
+\begin{document}
+\maketitle
+
+\noindent
+Released under the MIT licence. To cite these tools, see the repository page. All scripts were tested on Ubuntu 24.04 and should work on other Linux distributions.
+
+\tableofcontents
+
+% =============================================================================
+\section{Overview}
+
+These tools prepare the input of SPECTRA-PKA and analyse its output. SPECTRA-PKA computes the energy spectra of the primary knock-on atoms (PKAs) produced in a material under neutron irradiation. For this it needs two inputs, and the package has one tool to prepare each of them:
+\begin{itemize}
+	\item \textbf{The neutron flux in the material}, divided into energy groups. \code{openmc2specter.py} extracts it from the results of an OpenMC calculation, normalises it to the real power and writes it in the format read by SPECTRA-PKA. OpenMC is not mandatory: a flux from any other transport code can be used, if it is written in the same text format (Sec.~\ref{sec:openmc2specter}). In that case \code{openmc2specter.py} is not needed. OpenMC is the code used to test the workflow, and the rest of this guide refers to it. 	
+	\item \textbf{The recoil cross sections} of every isotope of the material: for each reaction, the probability that a neutron of a given energy produces a recoiling nucleus of a given energy. \code{njoy2spka.sh} computes them from evaluated nuclear data files in ENDF format (e.g.\ ENDF/B-VIII.0, JEFF-4.0), by running the code NJOY2016 and converting its output into the \code{.asc} files read by SPECTRA-PKA.
+\end{itemize}
+SPECTRA-PKA is then run by the user. Its output (\code{.out}) contains the PKA spectra of every recoiling isotope and element. Two tools analyse it: \code{spka\_plot.py} plots the spectra, and \code{spka\_compout.py} compares the results of two SPECTRA-PKA calculations.
+
+\begin{center}
+	\setlength{\fboxsep}{15pt}\setlength{\fboxrule}{0.3pt}%
+	\fcolorbox{gray}{gray!6}{%
+		\begin{tikzpicture}[font=\ttfamily\small, >=stealth, every node/.style={align=center, inner sep=3pt}]
+			\node (stp)  at (0,0)      {OpenMC statepoint};
+			\node (endf) at (6.5,0)    {ENDF files};
+			\node (o2s)  at (0,-1.1)   {openmc2specter.py};
+			\node (n2s)  at (6.5,-1.1) {njoy2spka.sh\\(NJOY + gendf2spectrapka.py)};
+			\node (flux) at (0,-2.2)   {flux file (SPECTER)};
+			\node (asc)  at (6.5,-2.2) {.asc files};
+			\node (spka) at (3.25,-3)  {SPECTRA-PKA};
+			\node (out)  at (3.25,-3.9) {.out};
+			\node (ana)  at (3.25,-4.8) {spka\_compout.py, spka\_plot.py};
+			\draw[->] (stp) -- (o2s);
+			\draw[->] (o2s) -- (flux);
+			\draw[->] (flux) |- (spka);
+			\draw[->] (endf) -- (n2s);
+			\draw[->] (n2s) -- (asc);
+			\draw[->] (asc) |- (spka);
+			\draw[->] (spka) -- (out);
+			\draw[->] (out) -- (ana);
+	\end{tikzpicture}}
+\end{center}
+
+\begin{table}[ht!]
+	\centering
+	\caption{Contents of the package: input and output of each script.}
+	\small
+	\renewcommand{\arraystretch}{1.5}
+	\begin{tabularx}{\textwidth}{>{\ttfamily}lLll}
+		\toprule
+		\normalfont Script & Task & Input & Output \\
+		\midrule
+		openmc2specter.py & extracts the neutron flux from an OpenMC calculation and normalises it to the real power & OpenMC statepoint & flux file \\
+		njoy2spka.sh & builds a whole library of recoil cross sections: for each isotope and temperature runs NJOY, then \code{gendf2spectrapka.py} & ENDF files & \code{.asc} files \\
+		gendf2spectrapka.py & required by \code{njoy2spka.sh}: converts the NJOY output of one isotope into the SPECTRA-PKA format & GENDF file & \code{.asc} file \\
+		gendf.py & required by \code{gendf2spectrapka.py}: reads the GENDF file; not called directly & -- & -- \\
+		spka\_compout.py & compares the results of two SPECTRA-PKA calculations, species by species & two \code{.out} files & tables, CSV \\
+		spka\_plot.py & plots the PKA spectra of one or two SPECTRA-PKA calculations & \code{.out} files & PDF figures \\
+		\bottomrule
+	\end{tabularx}
+\end{table}
+
+% =============================================================================
+\section{Requirements}
+
+\begin{table}[ht!]
+	\centering
+	\caption{Software requirements. Versions are those used for testing; others are likely to work.}
+	\renewcommand{\arraystretch}{1.5}
+	\begin{tabularx}{\textwidth}{lp{0.22\textwidth}L}
+		\toprule
+		Software & Version tested & Needed by \\
+		\midrule
+		Linux, bash $\geq$ 4 & Ubuntu 24.04 & \code{njoy2spka.sh} (associative arrays, \code{mapfile}) \\
+		Python & 3.12.3 & all Python scripts \\
+		numpy & 2.2.5 & \code{openmc2specter.py}, \code{spka\_plot.py} \\
+		matplotlib & 3.10.3 & \code{openmc2specter.py} (plot), \code{spka\_plot.py} \\
+		OpenMC (Python API) & 0.15.2 & \code{openmc2specter.py}; optional in \code{spka\_plot.py} (\code{--xml}) \\
+		NJOY2016 & 2016.78 & \code{njoy2spka.sh} \\
+		SPECTRA-PKA & commit \code{56e5bc5} & PKA calculation \\
+		gfortran, make, cmake & -- & building NJOY2016 and SPECTRA-PKA \\
+		awk, sed, find, readlink & GNU & \code{njoy2spka.sh} \\
+		\bottomrule
+	\end{tabularx}
+\end{table}
+
+\paragraph{OpenMC.} Only needed to convert a statepoint. The simplest installation is through conda:
+\begin{lstlisting}
+conda create -n openmc-env -c conda-forge openmc=0.15.2
+conda activate openmc-env
+\end{lstlisting}
+Alternatively, in a Python virtual environment with OpenMC built from source (as done for testing: \code{venv openmc-0.15.2}). The OpenMC Python API needs \code{numpy}, \code{h5py}, \code{pandas}, \code{scipy}, \code{lxml} and \code{uncertainties}, installed automatically by conda. The transport calculation also needs a continuous-energy cross-section library in OpenMC HDF5 format (e.g.\ ENDF/B-VIII.0 from \url{https://openmc.org}), pointed to by
+\begin{lstlisting}
+export OPENMC_CROSS_SECTIONS=/path/to/endfb-viii.0-hdf5/cross_sections.xml
+\end{lstlisting}
+\code{openmc2specter.py} only reads the statepoint and does not need the cross sections.
+
+\paragraph{NJOY2016.} Available at \url{https://github.com/njoy/NJOY2016}. Build with
+\begin{lstlisting}
+git clone https://github.com/njoy/NJOY2016.git
+cd NJOY2016 && mkdir bin && cd bin
+cmake -DCMAKE_BUILD_TYPE=Release .. && make
+\end{lstlisting}
+The executable \code{njoy} must be in the \code{PATH}, or its full path given in the variable \code{NJOY\_EXE}. The unmodified NJOY2016 is used: no patch of GROUPR is needed.
+
+\paragraph{SPECTRA-PKA.} Available at \url{https://github.com/fispact/SPECTRA-PKA} (GPL-3.0). The version used is commit \code{56e5bc5339f94559545795bab5a4aab562d973ee} (25 August 2025):
+\begin{lstlisting}
+git clone https://github.com/fispact/SPECTRA-PKA.git
+cd SPECTRA-PKA && git checkout 56e5bc5339f94559545795bab5a4aab562d973ee
+make            # gfortran; produces the executable spectra-pka
+\end{lstlisting}
+Put \code{spectra-pka} in the \code{PATH}.
+
+\paragraph{Installation of the scripts.} Copy the scripts into one folder, make them executable and add the folder to the \code{PATH}:
+\begin{lstlisting}
+mkdir -p ~/bin/spka_tools && cp *.py *.sh ~/bin/spka_tools/
+chmod +x ~/bin/spka_tools/*.py ~/bin/spka_tools/*.sh
+export PATH=$HOME/bin/spka_tools:$PATH     # e.g. in ~/.bashrc
+\end{lstlisting}
+\code{gendf.py} must be in the same folder as the real file of \code{gendf2spectrapka.py} (symbolic links to \code{gendf2spectrapka.py} are allowed).
+
+% =============================================================================
+\section{\texttt{openmc2specter.py}: flux file from OpenMC}
+\label{sec:openmc2specter}
+
+\paragraph{What it does.} Reads an OpenMC statepoint, takes the flux tally of the material, normalises it to n\,cm$^{-2}$\,s$^{-1}$ with the power and the volume given by the user, and writes it in the SPECTER format read by SPECTRA-PKA, keeping the energy groups of the tally. Optionally plots the spectrum.
+
+\paragraph{What the OpenMC model must contain.}
+The script reads two tallies from the statepoint, so both must be defined in the OpenMC model before the calculation is run. They are found by name; if the names differ from the defaults below, they can be given to the script.
+\begin{itemize}
+	\item A \textbf{flux tally} with score \code{flux} and an \code{EnergyFilter} (required). To obtain the flux in one material or region, add a \code{MaterialFilter} or \code{CellFilter} with that single material or cell; without it, the flux is averaged over the whole model, and the volume to give is that of the whole model. Default name: \code{flux spectrum}.
+	\item A \textbf{heating tally} with score \code{heating} and no additional filters, scoring the total heating in the model (eV per source particle); it is used to normalise the flux to the power. Default name: \code{heating global}. For the heating to include photons, run OpenMC with photon transport.
+\end{itemize}
+Example:
+\begin{lstlisting}[language=Python]
+import openmc
+import openmc.mgxs
+groups = openmc.mgxs.GROUP_STRUCTURES['ECCO-1968']     # same groups as the .asc files
+flux = openmc.Tally(name='flux spectrum')
+flux.filters = [openmc.MaterialFilter([cladding]), openmc.EnergyFilter(groups)]
+flux.scores = ['flux']
+heat = openmc.Tally(name='heating global')
+heat.scores = ['heating']
+openmc.Tallies([flux, heat]).export_to_xml()
+\end{lstlisting}
+\textbf{Use the same group structure for the flux tally and for the recoil matrices} (Sec.~\ref{sec:pitfalls}). If the structure is not available in \code{openmc.mgxs.GROUP\_STRUCTURES}, give its boundaries explicitly to the \code{EnergyFilter}, e.g.\ taken from the first block of an \code{.asc} file.
+
+\paragraph{Normalisation.}
+\[
+S = \frac{P}{H\,e}, \qquad \phi_g = \frac{S\,x_g}{V}
+\]
+with $P$ the power in W produced in the modelled geometry, $H$ the heating tally in eV per source particle, $e$ the elementary charge, $x_g$ the flux tally of group $g$ (cm per source particle) and $V$ the volume of the tallied region in cm$^3$. $P$ and $V$ must refer to the same modelled geometry: for a single pin of height $L$, $P$ is the power of that pin over $L$ (e.g.\ the linear power times $L$) and $V$ the volume of the tallied material over the same $L$.
+
+\paragraph{Usage.} Every setting is asked interactively, with a default in brackets (Enter accepts it; Tab completes file names and tally names). Command-line options only change the defaults, unless \code{--batch} is given.
+\begin{lstlisting}
+openmc2specter.py                       # interactive, latest statepoint here
+openmc2specter.py -s statepoint.125.h5 -P "150*70" -V 10.0 -o flux.dat --batch
+\end{lstlisting}
+
+\begin{table}[ht!]
+	\centering
+	\caption{Options of \code{openmc2specter.py}.}
+	\begin{tabularx}{\textwidth}{>{\ttfamily}p{0.25\textwidth}p{0.22\textwidth}L}
+		\toprule
+		\normalfont Option & Default & Meaning \\
+		\midrule
+		-s, --statepoint & latest \code{statepoint.*.h5} here & statepoint file \\
+		--flux-tally & \code{flux spectrum} & name of the flux tally \\
+		--heat-tally & \code{heating global} & name of the heating tally \\
+		-P, --power & none (required) & power of the modelled geometry in W; expressions allowed, e.g.\ \code{150*70} (linear power in W/cm $\times$ height in cm) \\
+		-V, --volume & none (required) & volume of the tallied region in cm$^3$ \\
+		-o, --output & \code{flux\_specter.dat} & output flux file \\
+		--plot & \code{flux\_spectrum.png} & plot file; \code{none} for no plot \\
+		-b, --batch & off & no questions, use defaults and options; stops if \code{-P} or \code{-V} is missing \\
+		\bottomrule
+	\end{tabularx}
+\end{table}
+
+\paragraph{Volume.} The script does not read the geometry; therefore, the volume of the system of interest must be given for correct normalisation of the flux. For the cladding of a pin of height $L$ (the axial extent of the model, not of the fuel column if they differ), \[V = \pi\,(r_o^2 - r_i^2)\,L .\] For complex geometries it can be obtained with an OpenMC \code{VolumeCalculation} on the tallied cell or material.
+
+\paragraph{Output.}
+\begin{itemize}
+	\item The flux file in SPECTER format, a text file described line by line in Tab.~\ref{tab:fluxfile}.
+	\item The plot: flux per unit lethargy and unit energy.
+	\item A summary on screen: model power, heating, source rate, volume, number of groups (and non-zero ones), energy range, total flux, mean and flux-weighted relative error, fraction of the flux (and of the flux above 100~keV) in groups with error below 5\%. The flux-weighted error is the meaningful one: groups with almost no flux have large relative errors and no weight.
+\end{itemize}
+\begin{table}[ht!]
+	\centering
+	\caption{Content of the flux file (SPECTER format), for a flux with $G$ energy groups. A flux from another code must be written in the same way.}
+	\label{tab:fluxfile}
+	\begin{tabularx}{\textwidth}{p{0.13\textwidth}p{0.27\textwidth}L}
+		\toprule
+		Line & Content & Meaning \\
+		\midrule
+		1 & title & free text; the script writes statepoint, tally, $P$ and $V$ \\
+		2 & \code{2 0 2 0 1.0 1.0} & fixed settings, always the same: the first \code{2} is the file type, the second \code{2} (third number) declares a flux per group and not per MeV; the other values are required by the format but do not affect the PKA spectra \\
+		3 & $G$ and \code{-1} & number of groups; \code{-1} means that no flux uncertainties follow \\
+		next $G+1$ & energy boundaries & in MeV, in increasing order, one per line \\
+		last $G$ & flux in each group & in n\,cm$^{-2}$\,s$^{-1}$, one per line, in the order of the boundaries \\
+		\bottomrule
+	\end{tabularx}
+\end{table}
+
+In the SPECTRA-PKA input, set \code{flux\_norm\_type=2} (flux in n\,cm$^{-2}$\,s$^{-1}$ per group) and \code{flux\_rescale\_value=1.0} (no rescaling: the flux is already normalised to the real power).
+
+\paragraph{Notes.} A \code{RuntimeWarning: invalid value encountered in divide} from OpenMC comes from groups with zero flux (relative error 0/0) and is harmless.
+
+% =============================================================================
+\section{\texttt{njoy2spka.sh}: SPECTRA-PKA library from ENDF files}
+\label{sec:njoy2spka}
+
+\paragraph{What it does.} Builds a complete library of recoil cross sections for SPECTRA-PKA from a folder of ENDF files. For each selected isotope and temperature it runs NJOY with a fixed input template, then calls \code{gendf2spectrapka.py} to convert the NJOY output (a GENDF file) into an \code{.asc} file.
+
+The result is one file per isotope and temperature, \code{SPKA\_<name>/<T>K/<isotope>.asc}. Each file contains, for every reaction of that isotope, the cross section for a neutron of incident group $i$ to produce a recoil in energy group $j$. The recoils are the heavy nuclei and the emitted protons and alphas; for neutron capture only the cross section is given. A settings file records the choices made and the outcome for each isotope.
+
+\paragraph{Usage.} From the folder where the library is to be created:
+\begin{lstlisting}
+njoy2spka.sh
+\end{lstlisting}
+The script is interactive: it has no command-line options, and once started it asks the following questions in the terminal, one at a time. A default, where there is one, is shown in brackets and accepted with Enter.
+\begin{enumerate}
+	\item the folder of ENDF files, with one isotope per file. File names do not matter: the script reads the isotope ($Z$, $A$ and isomeric state) and the MAT number needed by NJOY from the header at the beginning of each file (section MF1/MT451). Files that are not in ENDF format, or whose target is the neutron ($Z=0$), are skipped and listed;
+	\item whether to process all isotopes or a list, given as names (\code{Fe56 Cr52}) or as a file with one name per line (\code{\#} starts a comment); \code{Fe56}, \code{fe056}, \code{Fe-56} are equivalent, metastable states are written \code{Ta180m};
+	\item the temperatures in K, space-separated (default \code{293.6});
+	\item the weighting function \code{iwt} (default 3), from the list in Tab.~\ref{tab:iwt};
+	\item the group structure \code{ign} (default 30, UKAEA 1025 groups), any of the NJOY2016 built-in structures \code{2}--\code{36}; \code{ign=20} is ECCO 1968 groups;
+	\item the library name (default: name of the ENDF folder), used for the output folder \code{SPKA\_<name>}.
+\end{enumerate}
+A summary is shown before starting. An existing output folder is reused and files with the same name are overwritten.
+
+\begin{table}[ht!]
+	\centering
+	\caption{Weighting functions accepted by \code{njoy2spka.sh} (those that need no extra NJOY cards).}
+	\label{tab:iwt}
+	\begin{tabular}{cl}
+		\toprule
+		\code{iwt} & Weighting function \\
+		\midrule
+		2 & constant \\
+		3 & $1/E$ \\
+		5 & EPRI-cell LWR \\
+		6 & thermal -- $1/E$ -- fission + fusion \\
+		7 & as 6, temperature-dependent thermal part \\
+		8 & thermal -- $1/E$ -- fast reactor -- fission + fusion \\
+		9, 10 & CLAW (10: temperature-dependent thermal part) \\
+		11, 12 & VITAMIN-E (12: temperature-dependent thermal part) \\
+		\bottomrule
+	\end{tabular}
+\end{table}
+
+\paragraph{NJOY sequence.} \code{moder}, \code{reconr} (tolerance 0.001), \code{broadr} (tolerance 0.001), \code{moder}, \code{thermr} (free gas, up to 4~eV), \code{groupr} at infinite dilution ($\sigma_0 = 10^{10}$~b) with card 9 \code{21/ 25/ 26/ 3 102/} (emitted protons, emitted alphas, heavy recoils, capture), \code{moder}. The full template is written in the settings file.
+
+\paragraph{Output.} The library folder contains:
+\begin{lstlisting}
+SPKA_<name>/
+SPKA_<name>/<T>K/<isotope>.asc              one file per isotope and temperature
+SPKA_<name>/<T>K/failed_logs/               input, output and logs of failed isotopes
+SPKA_<name>/<T>K/settings.txt               settings, if one temperature
+SPKA_<name>/settings_<T1>K_<T2>K.txt        settings, if several temperatures
+\end{lstlisting}
+The settings file contains date, user, ENDF folder, NJOY executable and version, converter, temperatures, \code{iwt}, \code{ign}, the status and time of every isotope (\code{ok}, \code{FAILED (njoy)}, \code{FAILED (conversion)}) and the NJOY template. It is rewritten after every isotope, so it is complete even if the run is interrupted.
+
+\paragraph{Notes.}
+\begin{itemize}
+	\item File names follow the isotope, not the ENDF file: \code{Fe56.asc}, \code{Ta180m.asc}. The UKAEA-distributed libraries use a different convention (\code{Fe056s.asc}).
+	\item The same isotope found twice in the folder stops the script.
+	\item \code{ign=1} (user-defined structure) and \code{iwt} values needing extra cards are not supported.
+	\item With \code{iwt=8}, groups above 20~MeV are not weighted: high-threshold channels may be empty if the group structure extends beyond 20~MeV (\code{ign=30}). For fission or fast-reactor spectra, which are negligible above 20~MeV, this has no effect.
+	\item Time: from about 1 to 5~min per isotope and temperature with 1968 groups, depending on the isotope (ENDF/B-VIII.0: 320 isotope--temperature pairs in about 9.5~h).
+\end{itemize}
+
+% =============================================================================
+\section{\texttt{gendf2spectrapka.py} and \texttt{gendf.py}: GENDF to \texttt{.asc}}
+
+\paragraph{What they do.} \code{gendf2spectrapka.py} converts one GENDF file, the group-wise output of the NJOY module GROUPR, into the \code{.asc} format. \code{gendf.py} is a utility module that reads the GENDF format and stores its content in a form convenient for \code{gendf2spectrapka.py}. The conversion is the last step of \code{njoy2spka.sh}, which runs it automatically for every isotope: users who build a library with \code{njoy2spka.sh} never need to call these scripts.
+
+\code{gendf2spectrapka.py} can also be used directly by users who want to run NJOY themselves, with settings that \code{njoy2spka.sh} does not offer (e.g.\ a user-defined group structure or weighting function, or other tolerances), and use the resulting GENDF file in SPECTRA-PKA.
+
+\paragraph{Usage.} Give the input and the output file:
+\begin{lstlisting}
+gendf2spectrapka.py gendf.dat output.asc
+\end{lstlisting}
+\code{gendf.dat} is the GENDF file written by NJOY GROUPR (\code{tape27} in \code{njoy2spka.sh}), which normally contains MF21, MF25 and MF26 (matrices) and MF3/MT102 (capture), those requested by the template. In a user-written NJOY input, keep the same sections, with capture last (see below). The script prints the number of blocks, data lines and groups written.
+
+\paragraph{What it writes.} One block per (MF, MT) section of the GENDF file, in the order of the file:
+\begin{itemize}
+	\item a header with the reaction name (e.g.\ \code{(n,elastic) recoil matrix}, \code{(n,a) alpha matrix}, \code{(n,g) cross section}), MT, the maximum energy and the grid sizes;
+	\item in the first block only, the recoil and incident group boundaries in MeV, rounded to five significant figures as in the UKAEA files (the recoil grid is the same as the incident grid);
+	\item the data lines: incident group, recoil group, P0 and P1 for matrices; incident group and cross section for vectors.
+\end{itemize}
+Two features are required by SPECTRA-PKA and not documented in its manual:
+\begin{itemize}
+	\item a matrix without data is written with an explicit zero record, otherwise SPECTRA-PKA discards the block;
+	\item the first block must be a matrix: if it is a vector, SPECTRA-PKA stops reading the file. This is why capture (\code{3 102}) is the last entry of card 9 in the NJOY template.
+\end{itemize}
+
+\code{gendf.py} provides \code{parse(file)} (sections and group boundaries) and \code{matrix(section)} (group-to-group matrix). Run directly (\code{python3 gendf.py gendf.dat}), it lists the sections of a GENDF file, which is useful for a quick check.
+
+% =============================================================================
+\section{Running SPECTRA-PKA}
+\label{sec:running}
+
+This section only shows how the files produced by the tools enter a SPECTRA-PKA calculation. All the input keywords are described in the SPECTRA-PKA manual, distributed with the code (folder \code{manual}).
+
+A minimal input in the columns format, for natural Fe (atomic fractions = isotopic abundances):
+\begin{lstlisting}
+flux_filename="/abs/path/flux_ecco1968.dat"
+results_stub="fe_endf80_293.6K_ecco1968"
+number_pka_files=4
+num_columns=4
+columns= pka_filename pka_ratios parent_ele parent_num
+"/abs/path/SPKA_ENDF80/293.6K/Fe54.asc" 0.05845 Fe 54
+"/abs/path/SPKA_ENDF80/293.6K/Fe56.asc" 0.91754 Fe 56
+"/abs/path/SPKA_ENDF80/293.6K/Fe57.asc" 0.02119 Fe 57
+"/abs/path/SPKA_ENDF80/293.6K/Fe58.asc" 0.00282 Fe 58
+flux_norm_type=2
+flux_rescale_value=1.0
+pka_filetype=2
+energies_once_perfile=.t.
+do_mtd_sums=.t.
+do_global_sums=.t.
+do_exclude_light_from_total=.t.
+do_tdam=.f.
+max_global_recoils=400
+\end{lstlisting}
+Run with
+\begin{lstlisting}
+spectra-pka run.in > run.log 2>&1
+grep -c "^ reading" run.log        # must equal number_pka_files
+grep "error opening" run.log       # must be empty
+\end{lstlisting}
+\begin{itemize}
+	\item \code{pka\_ratios} are atomic fractions of the isotopes in the material (element fraction $\times$ isotopic abundance). Check that they sum to 1: SPECTRA-PKA renormalises them to 1 and prints only a generic message, the same for a rounding difference and for a typing error.
+	\item \code{do\_global\_sums=.t.} is required by all the analysis scripts below.
+	\item Recoils from neutron capture are not included in this example: the capture cross sections in the \code{.asc} files are read but not used. To estimate these recoils, set \code{do\_ngamma\_estimate=.t.} and give the parent and daughter masses of every isotope (see the SPECTRA-PKA manual).
+	\item Use absolute paths and one folder per run (\code{results\_stub}).
+\end{itemize}
+
+% =============================================================================
+\section{\texttt{spka\_compout.py}: comparing two SPECTRA-PKA calculations}
+
+\paragraph{What it does.} Compares the \code{.out} files of two SPECTRA-PKA calculations of the same material, which differ for example in the nuclear data library, the temperature or the neutron flux. It tells how much the PKA spectra change, and which recoiling species are responsible. The first file is taken as the reference. The comparison can be performed either by recoiling element or by recoiling isotope.
+
+\paragraph{Usage.} Give the two files; without \code{-k} the script asks what to compare:
+\begin{lstlisting}
+spka_compout.py ref.out other.out                   # interactive
+spka_compout.py ref.out other.out -k e              # all elements
+spka_compout.py ref.out other.out -k i -s Fe56 Ni58 --csv cmp.csv
+\end{lstlisting}
+\paragraph{Quantities compared.} A \emph{species} is a recoiling element or isotope, and the \emph{total} is the sum over all species except H, He and the unidentified recoils. For the total and for each species present in both files, the script prints:
+\begin{itemize}
+	\item $N_1$ and $N_2$, the PKA production rates in file 1 and file 2: number of PKAs of that species produced per second and per atom of the material, summed over all recoil energies;
+	\item $E_1$ and $E_2$, the mean energies of those PKAs, in eV;
+	\item the relative differences with respect to file 1, in per cent:
+	\[ d_N = \frac{N_2-N_1}{N_1}, \qquad d_E = \frac{E_2-E_1}{E_1} \]
+	(columns \code{dN} and \code{dE});
+	\item the weight of the species, $w = N_1/N_1^\mathrm{tot}$: the fraction of the total PKA production rate due to that species. It is calculated only for file 1, the reference, and shows how important the species is;
+	\item the shape difference, which compares how the PKAs are distributed in energy, whatever their number:
+	\[
+	\text{shape} = \frac12\sum_k \left|\frac{N_{2,k}}{N_2} - \frac{N_{1,k}}{N_1}\right| ,
+	\]
+	with $N_{1,k}$ the PKAs of file 1 in recoil-energy group $k$. It is the fraction of PKAs that lie in different energy groups: 0 for the same shape, 1 for no overlap. The two files must have the same recoil-energy groups, otherwise it is meaningless (close to 1).
+\end{itemize}
+
+\paragraph{Summary.} After the table, the script prints a summary with these parts:
+\begin{itemize}
+	\item \textbf{Total}: rate, mean energy and shape difference of the total spectrum, and how much it changes energy group by energy group.
+	\item \textbf{Contributions to the change of the total}: the part of the relative change of the total PKA rate and mean energy that is due to each species. It depends on both the relative difference and the weight of the species: a large difference in a species of low weight has a negligible effect, whereas a small difference in a species of high weight can be dominant. For example, a 2\% increase in the PKA rate of a species with $w = 70\%$ changes the total rate by $+1.4\%$. When all the species are compared, the contributions add up to the relative change of the total.	
+	\item \textbf{Statistics} of the differences over the compared species, H and He included. The mean weighted by $w$ uses all of them, and abundant species count more. The unweighted mean, the median and the largest differences use only the species with $w$ of at least \code{--min-frac} (default 0.1\%), so that very rare species do not dominate.
+	\item \textbf{Identical}: species whose rate and mean energy are the same in the two files (differences below 0.001\%).
+	\item \textbf{Minor or incomplete}: species with $w$ below \code{--min-frac} whose rate or mean energy differs by more than 10\%, and species present in only one file. They usually have a negligible weight; in most cases the recoil data of a reaction are missing in one of the two libraries.
+	\item \textbf{H and He}: listed separately, because they are not part of the total.
+\end{itemize}
+The contribution of a species (columns \code{effect}) is $(N_2 - N_1)/N_1^\mathrm{tot}$ on the total rate, and
+\[
+\frac{\bar w\,(E_2 - E_1) + (w_2 - w_1)(\bar E - E_1^\mathrm{tot})}{E_1^\mathrm{tot}}
+\]
+on the total mean energy, with $w_1$ and $w_2$ the weights of the species in the two files (each calculated with the total of its own file), and $\bar w$ and $\bar E$ the averages of the two files. The first term comes from the change in energy of the species, the second from the change in its weight.
+
+\begin{table}[ht!]
+	\centering
+	\caption{Options of \code{spka\_compout.py}.}
+	\begin{tabularx}{\textwidth}{>{\ttfamily}p{0.22\textwidth}p{0.12\textwidth}L}
+		\toprule
+		\normalfont Option & Default & Meaning \\
+		\midrule
+		-k, --kind & asked & \code{e} elements, \code{i} isotopes \\
+		-s, --species & all & species to compare (needs \code{-k}) \\
+		--emed & \code{out} & mean energy from the \code{.out} (\code{out}) or recomputed (\code{calc}) \\
+		--top & 8 & species listed in the contributions to the change of the total \\
+		--min-frac & 1e-3 & weight below which a species is ``minor'' \\
+		--min-total & 0 & species with fewer PKAs in both files are skipped \\
+		--csv & -- & write the table as CSV \\
+		\bottomrule
+	\end{tabularx}
+\end{table}
+
+% =============================================================================
+\section{\texttt{spka\_plot.py}: plots}
+
+\begin{lstlisting}
+spka_plot.py RUN.out                                   # interactive
+spka_plot.py RUN.out -s Fe Ni Cr Mn --rep 2 --log
+spka_plot.py A.out B.out -s Fe Ni Cr --labels ENDF JEFF --rep 5 --log -o cmp.pdf
+\end{lstlisting}
+Species are the recoiling isotopes (\code{Fe56}) or elements (\code{Fe}) of the summed spectra, plus \code{Total}, always added. With one file any number of species, one colour each; with two files at most three species besides the total, one colour per file and one line style per species.
+
+\begin{table}[ht!]
+	\centering
+	\caption{Representations (\code{--rep}).}
+	\begin{tabularx}{\textwidth}{clL}
+		\toprule
+		\code{--rep} & Quantity & Notes \\
+		\midrule
+		1 & $\mathrm{d}N/\mathrm{d}E = N_k/\Delta E_k$ & independent of the grid \\
+		2 & $E\,\mathrm{d}N/\mathrm{d}E = N_k/\ln(E_k^\mathrm{high}/E_k^\mathrm{low})$ & default; area $\propto$ number of PKAs on a log $x$ axis \\
+		3 & fraction of PKAs above $E$ & linear $y$, from 1 to 0 \\
+		4 & $N_k$ as in the \code{.out} & depends on the grid \\
+		5 & all four & one PDF each, suffixes \code{\_pereV}, \code{\_lethargy}, \code{\_cumulative}, \code{\_pergroup} \\
+		\bottomrule
+	\end{tabularx}
+\end{table}
+
+\begin{table}[ht!]
+	\centering
+	\caption{Options of \code{spka\_plot.py}.}
+	\begin{tabularx}{\textwidth}{>{\ttfamily}p{0.28\textwidth}L}
+		\toprule
+		\normalfont Option & Meaning \\
+		\midrule
+		-s, --species & species to plot (skips the questions) \\
+		--rep N & representation 1--5 (default 2) \\
+		--log & logarithmic $y$ axis ($x$ is always logarithmic; ignored for 3) \\
+		--natoms N & atomic density (atoms/cm$^3$): $y$ in PKAs\,s$^{-1}$\,cm$^{-3}$ \\
+		--xml F --material M & atomic density from an OpenMC \code{materials.xml} (needs \code{openmc}) \\
+		--xmin, --xmax & $x$ limits in eV (default $x_\mathrm{min}$ = 10~eV) \\
+		--labels L1 L2 & legend labels of the two files (default: the part of the paths that differs) \\
+		--title T & plot title \\
+		-o FILE & output PDF (default \code{<first .out>\_<kind>\_<rep>.pdf}) \\
+		\bottomrule
+	\end{tabularx}
+\end{table}
+
+% =============================================================================
+\section{SPECTRA-PKA: things to know}
+\label{sec:pitfalls}
+
+These points come from reading the SPECTRA-PKA source code (commit \code{56e5bc5}) and from the tests made with these tools.
+\begin{enumerate}
+	\item \textbf{Flux on the grid of the recoil data.} If the flux groups differ from the incident groups of the \code{.asc} files, SPECTRA-PKA maps the cross sections onto the flux grid with a flat average, without self-shielding. For a steel in a fast spectrum this overestimates the number of PKAs by about 1.5\% and underestimates their mean energy by 0.5\%. Tally the flux on the grid of the library.
+	\item \textbf{Mean energy of single channels.} The \code{AVERAGE PKA ENERGY} printed below each reaction-channel spectrum is not the mean energy (it weights each group by its width); it can be wrong by a factor up to $\sim$15. The values of the summed spectra (isotopes, elements, total) are correct.
+	\item \textbf{Files not found.} If an \code{.asc} file cannot be opened, SPECTRA-PKA prints a one-line message (\code{error opening pka or cross section files}) and stops reading all the following files, but still writes the summed spectra with the files read so far and ends normally. Always check the log (number of \code{reading} lines, no \code{error opening}).
+	\item \textbf{Fractions renormalised.} \code{pka\_ratios} are renormalised to 1. The message printed on screen and in the log (\code{normalising ratios to 1}) is the same for a rounding difference and for a typing error, so it does not reveal the latter (a missing space between columns makes a fraction default to 1).
+	\item \textbf{Unknown recoils.} Residuals of reactions not in the internal table (lumped MT=5, (n,$^3$He), \dots) are labelled \code{unknown} and excluded from the total; their protons and alphas are counted. Compare evaluations through summed spectra, not channel by channel.
+	\item \textbf{Metastable targets.} Some evaluations give natural Ta-180 as the metastable state (JEFF-4.0: \code{Ta180m.asc}); the input must use the file name actually present.
+	\item \textbf{Missing recoil data.} Some evaluations give only the emitted light particles for a reaction, not the heavy residual (e.g.\ Ni-58 (n,p) in ENDF/B-VIII.0): the corresponding recoils are absent. \code{spka\_compout.py} lists such species as ``only in 1/2''.
+\end{enumerate}
+
+% =============================================================================
+\section{Example: complete workflow}
+
+The example computes the PKA spectra of iron in a reactor, first with ENDF/B-VIII.0 data, and then compares them with a calculation based on JEFF:
+\begin{enumerate}
+	\item \textbf{Flux.} \code{openmc2specter.py} reads the results of an OpenMC calculation in which the flux was tallied in the 1968 ECCO groups, and writes \code{flux\_ecco1968.dat}. The power is a linear power of 150~W/cm times a height of 70~cm; the volume of the material is 10~cm$^3$.
+	\item \textbf{Recoil cross sections.} \code{njoy2spka.sh} processes all the ENDF files of a folder at 293.6~K, with weighting function 8 and group structure 20, the same 1968 ECCO groups as the flux. The \code{.asc} files are written in \code{SPKA\_ENDF80/293.6K}. This step is slow, but is done once per library.
+	\item \textbf{PKA spectra.} SPECTRA-PKA combines the two. Its input \code{fe.in} is written by the user, with \code{results\_stub="fe"}, and gives the flux file, the \code{.asc} files and the composition, as in Sec.~\ref{sec:running}. The two \code{grep} commands check that all the files were read.
+	\item \textbf{Analysis.} \code{spka\_compout.py} compares the result with \code{fe\_jeff.out}, obtained by repeating steps 2 and 3 with the JEFF files; \code{spka\_plot.py} plots the spectra of three iron isotopes.
+\end{enumerate}
+
+\begin{lstlisting}
+# 1. flux from OpenMC (ECCO-1968 tally)
+cd run_ecco1968 && openmc2specter.py -s statepoint.125.h5 -P "150*70" -V 10.0 \
+-o ../flux_ecco1968.dat --batch
+
+# 2. recoil library from ENDF/B-VIII.0 (answers: folder, y, 293.6, 8, 20, ENDF80, y)
+cd ~/libraries && njoy2spka.sh
+
+# 3. SPECTRA-PKA
+cd run_fe && spectra-pka fe.in > fe.log 2>&1
+grep -c "^ reading" fe.log; grep "error opening" fe.log
+
+# 4. comparison, plots
+spka_compout.py fe.out ../run_jeff/fe_jeff.out -k i > endf_vs_jeff.txt
+spka_plot.py fe.out -s Fe54 Fe56 Fe57 --rep 5 --log -o fe_isotopes.pdf
+\end{lstlisting}
+
+\end{document}
